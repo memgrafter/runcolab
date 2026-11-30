@@ -1,0 +1,27 @@
+[package]
+name = "colab-rs"
+version = "0.1.0"
+edition = "2024"
+
+[[bin]]
+name = "runcolab"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+ctrlc = { version = "3", features = ["termination"] }
+fs2 = "0.4"
+hex = "0.4"
+libc = "0.2"
+md-5 = "0.10.6"
+pem = "3"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+toml = "0.8"

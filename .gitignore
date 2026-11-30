@@ -1,0 +1,23 @@
+# Rust build outputs
+target/
+
+# Terraform local data and variable values
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars
+*.tfvars.json
+
+# Local credentials and environment files
+*.sa.json
+*.key.json
+*-sa.json
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Python and macOS artifacts
+__pycache__/
+*.py[cod]
+.DS_Store

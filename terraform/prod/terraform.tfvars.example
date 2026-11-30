@@ -1,0 +1,10 @@
+# Copy to terraform.tfvars (gitignored) when ready to provision.
+# NEVER point credentials_file at ~/.config/gcloud/application_default_credentials.json.
+project_id       = "your-dedicated-colab-rs-project"
+credentials_file = "~/.config/colab-rs/terraform-admin-sa.json"
+region           = "us-central1" # Must be us-central1, us-east1, or us-west1 for Always Free
+bucket_name      = "colab-rs-ckpts-prod-REPLACEME"
+
+hot_ttl_days     = 2
+staging_ttl_days = 3
+drain_ttl_days   = 5
