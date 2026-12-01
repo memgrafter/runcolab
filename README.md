@@ -15,6 +15,8 @@ runcolab start experiment
 
 Use `--gpu CPU` for a CPU runtime. `start` supervises the job in the foreground. In a second terminal, use `runcolab status experiment`, `runcolab logs experiment`, or `runcolab stop experiment`. A training pause returns 75 from `start` after its final checkpoint has been verified locally. Cancellation before training returns 130. Start the same job again to resume it. `runcolab verify-stopped` queries Colab to confirm zero burn. `runcolab watchdog` checks job heartbeats and deadlines, stops orphaned managed jobs, and alerts on assignments it cannot attribute to a job.
 
+Each workload reports one line to stderr before provisioning, about once per minute while running, and after Colab confirms zero active assignments and zero burn. The same observations are appended to `~/data/runcolab-usage.jsonl` with a UTC timestamp, job name, run ID, phase, remaining balance in compute units, hourly burn, and assignment count. These values cover the entire Colab account. Set `usage_log` in `config.toml` to override the path. Relative paths resolve from the config directory.
+
 ## Checkpoint protocol
 
 The VM extracts the optional workspace archive, restores a verified checkpoint, runs the optional `--setup` command, and launches the workload. Train in the workspace and publish completed steps under `--checkpoint-dir` (default `checkpoints`), using an atomic rename from a staging directory to `step-N`. A completed step includes either an RSI-compatible `COMPLETE.json` or a `STEP.json` containing `{"step": N}`. Keep published steps immutable. The shim bundles checkpoint data and writes a second `COMPLETE.json` containing the bundle's size and SHA-256.

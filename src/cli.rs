@@ -1,5 +1,5 @@
 use crate::{
-    colab::{Colab, CommandRunner, ProcessRunner, Retry},
+    colab::{Colab, CommandRunner, ProcessRunner, Retry, Usage},
     config::{Config, Job, JobSpec, RunState, open_lock, validate_name, write_json},
     quota::Ledger,
     storage::{
@@ -9,11 +9,13 @@ use crate::{
     watchdog,
 };
 use anyhow::{Context, Result, anyhow, bail, ensure};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use clap::{Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, File},
+    fs::{self, File, OpenOptions},
+    io::Write,
+    os::unix::fs::OpenOptionsExt,
     path::{Component, Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -25,6 +27,7 @@ use std::{
 const EXIT_TIMEOUT: u8 = 124;
 const EXIT_PAUSED: u8 = 75;
 const SHIM_BYTES: &[u8] = include_bytes!("../shim/worker_shim.py");
+const USAGE_SAMPLE_INTERVAL: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(
@@ -193,6 +196,35 @@ pub(crate) struct Controller<'a> {
 }
 
 #[derive(Serialize)]
+struct UsageRecord<'a> {
+    timestamp: DateTime<Utc>,
+    job: &'a str,
+    run_id: &'a str,
+    phase: &'a str,
+    #[serde(flatten)]
+    usage: Usage,
+}
+
+impl UsageRecord<'_> {
+    fn append(&self, path: &Path) -> Result<()> {
+        let mut line = serde_json::to_vec(self)?;
+        line.push(b'\n');
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let mut file = OpenOptions::new()
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)?;
+        fs2::FileExt::lock_exclusive(&file)?;
+        file.write_all(&line)?;
+        file.sync_data()?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize)]
 struct WorkerConfig<'a> {
     command: &'a [String],
     setup: &'a Option<String>,
@@ -331,6 +363,36 @@ impl Controller<'_> {
         Ok(lock)
     }
 
+    fn report_usage(&self, name: &str, run: &RunState, phase: &str, usage: Usage) {
+        let record = UsageRecord {
+            timestamp: Utc::now(),
+            job: name,
+            run_id: &run.id,
+            phase,
+            usage,
+        };
+        eprintln!(
+            "Colab usage {name} [{phase}] | {:.2} CU remaining | {:.2} CU/hr | {} active",
+            usage.balance, usage.rate, usage.active_assignments
+        );
+        let path = &self.config.usage_log;
+        if let Err(error) = record.append(path) {
+            eprintln!(
+                "warning: could not append Colab usage to {}: {error:#}",
+                path.display()
+            );
+        }
+    }
+
+    fn sample_usage(&self, name: &str, run: &RunState) -> Result<Usage> {
+        let mut colab = self.colab(name, run);
+        colab.command_timeout = Duration::from_secs(5);
+        colab.verify_owner(run)?;
+        let usage = colab.usage()?;
+        colab.verify_owner(run)?;
+        Ok(usage)
+    }
+
     fn start(&self, name: &str, interrupted: &AtomicBool) -> Result<u8> {
         let preflight = self.preflight_lock(name)?;
         let job_lock = self.job_lock(name)?;
@@ -362,9 +424,11 @@ impl Controller<'_> {
                 );
             }
         }
-        self.account()
+        let usage = self
+            .account()
             .verify_stopped()
             .context("provisioning requires an idle Colab account")?;
+        colab.verify_owner(&run)?;
         if interrupted.load(Ordering::Relaxed) {
             return Ok(130);
         }
@@ -375,16 +439,18 @@ impl Controller<'_> {
         job.run = Some(run.clone());
         job.last_exit = None;
         self.config.save(&job)?;
+        self.report_usage(name, &run, "start", usage);
 
         drop(preflight);
         // Every failure from this point, including ambiguous provisioning, enters teardown.
         let (shutdown, shutdown_rx) = mpsc::channel();
         let (result, cleaned) = std::thread::scope(|scope| {
+            let (usage_done, usage_rx) = mpsc::channel();
             let timer_run = run.clone();
             scope.spawn(move || {
                 let time = remaining(timer_run.deadline).unwrap_or_default();
                 if shutdown_rx.recv_timeout(time) == Err(mpsc::RecvTimeoutError::Timeout)
-                    && let Err(error) = self.teardown(name, Some(&timer_run))
+                    && let Err(error) = self.teardown(name, &timer_run)
                 {
                     eprintln!("{error:#}");
                 }
@@ -416,12 +482,35 @@ impl Controller<'_> {
                 );
                 write_json(&heartbeat, &Utc::now().timestamp())?;
                 self.config.save(&job)?;
+                let sampling_run = run.clone();
+                scope.spawn(move || {
+                    while usage_rx.recv_timeout(USAGE_SAMPLE_INTERVAL)
+                        == Err(mpsc::RecvTimeoutError::Timeout)
+                    {
+                        let sample = self.sample_usage(name, &sampling_run);
+                        if usage_rx.try_recv() != Err(mpsc::TryRecvError::Empty) {
+                            break;
+                        }
+                        match sample {
+                            Ok(usage) => self.report_usage(name, &sampling_run, "running", usage),
+                            Err(error) => eprintln!(
+                                "warning: could not sample Colab usage for {name}: {error:#}"
+                            ),
+                        }
+                    }
+                });
                 self.run_job(&mut job, &run, &colab, interrupted)
             });
-            let cleaned = self.teardown(name, Some(&run));
+            let _ = usage_done.send(());
+            let cleaned = self.teardown(name, &run);
             let _ = shutdown.send(());
             let _ = maintenance_done.send(());
             (result, cleaned)
+        });
+        let cleaned = cleaned.map(|usage| {
+            if let Some(usage) = usage {
+                self.report_usage(name, &run, "end", usage);
+            }
         });
         match (result, cleaned) {
             (Ok(code), Ok(())) => {
@@ -711,7 +800,7 @@ impl Controller<'_> {
                         format!("cannot recover ownership of unreadable job {name}: {error:#}")
                     })?;
                 drop(preflight);
-                self.teardown(name, Some(&run))?;
+                self.finish_teardown(name, &run)?;
                 if locked {
                     fs::remove_file(self.journal(name))?;
                 }
@@ -728,11 +817,13 @@ impl Controller<'_> {
             );
             if self.journal(name).exists() {
                 let run = crate::config::read_json(&self.journal(name))?;
-                self.teardown(name, Some(&run))?;
+                self.finish_teardown(name, &run)?;
                 fs::remove_file(self.journal(name))?;
                 return Ok(());
             }
-            return self.teardown(name, None);
+            let _account = self.account_lock()?;
+            self.account().verify_stopped()?;
+            return Ok(());
         };
         if let Err(e) = write_json(&self.pause_path(name, &run), &true) {
             eprintln!("warning: local pause request failed: {e:#}");
@@ -753,7 +844,7 @@ impl Controller<'_> {
             let observed = match self.config.job(name) {
                 Ok(job) => job,
                 Err(e) => {
-                    self.teardown(name, Some(&run))?;
+                    self.teardown(name, &run)?;
                     return Err(e.context("billing stop verified; checkpoint state unreadable"));
                 }
             };
@@ -779,7 +870,7 @@ impl Controller<'_> {
                     let mut observed = match self.config.job(name) {
                         Ok(job) => job,
                         Err(e) => {
-                            self.teardown(name, Some(&run))?;
+                            self.finish_teardown(name, &run)?;
                             return Err(e.context("billing stopped; checkpoint state unreadable"));
                         }
                     };
@@ -836,7 +927,7 @@ impl Controller<'_> {
             match self.config.job(name) {
                 Ok(job) => self.reap_locked(job, &run, EXIT_TIMEOUT)?,
                 Err(error) => {
-                    self.teardown(name, Some(&run))?;
+                    self.finish_teardown(name, &run)?;
                     return Err(
                         error.context("billing stop verified; final checkpoint state unreadable")
                     );
@@ -906,7 +997,7 @@ impl Controller<'_> {
             match self.config.job(name) {
                 Ok(job) => self.reap_locked(job, run, code),
                 Err(_) => {
-                    self.teardown(name, Some(run))?;
+                    self.finish_teardown(name, run)?;
                     if self.journal(name).exists() {
                         fs::remove_file(self.journal(name))?;
                     }
@@ -915,7 +1006,7 @@ impl Controller<'_> {
             }
         } else {
             // Only the foreground owner writes job state while it holds the job lock.
-            self.teardown(name, Some(run))
+            self.teardown(name, run).map(|_| ())
         }
     }
 
@@ -925,7 +1016,7 @@ impl Controller<'_> {
         {
             return Ok(());
         }
-        self.teardown(&job.name, Some(run))?;
+        self.finish_teardown(&job.name, run)?;
         job.run = None;
         job.last_exit = Some(i32::from(code));
         self.config.save(&job)?;
@@ -937,35 +1028,42 @@ impl Controller<'_> {
         Ok(())
     }
 
-    fn teardown(&self, name: &str, run: Option<&RunState>) -> Result<()> {
-        let _lock = self.account_lock()?;
-        if let Some(run) = run {
-            if self.journal(name).exists() {
-                let owner: RunState = match crate::config::read_json(&self.journal(name)) {
-                    Ok(owner) => owner,
-                    Err(error) => {
-                        eprintln!("warning: ownership journal unreadable: {error:#}");
-                        run.clone()
-                    }
-                };
-                if owner.id != run.id {
-                    return Ok(());
-                }
-                return self
-                    .colab(name, &owner)
-                    .stop_and_verify(name, &owner, self.retry);
-            }
-            // A concurrent reaper may already have verified and retired this run.
-            if self
-                .config
-                .job(name)
-                .is_ok_and(|job| job.run.as_ref().is_none_or(|r| r.id != run.id))
-            {
-                return Ok(());
-            }
-            return self.colab(name, run).stop_and_verify(name, run, self.retry);
+    fn finish_teardown(&self, name: &str, run: &RunState) -> Result<()> {
+        if let Some(usage) = self.teardown(name, run)? {
+            self.report_usage(name, run, "end", usage);
         }
-        self.account().verify_stopped()
+        Ok(())
+    }
+
+    fn teardown(&self, name: &str, run: &RunState) -> Result<Option<Usage>> {
+        let _lock = self.account_lock()?;
+        if self.journal(name).exists() {
+            let owner: RunState = match crate::config::read_json(&self.journal(name)) {
+                Ok(owner) => owner,
+                Err(error) => {
+                    eprintln!("warning: ownership journal unreadable: {error:#}");
+                    run.clone()
+                }
+            };
+            if owner.id != run.id {
+                return Ok(None);
+            }
+            return self
+                .colab(name, &owner)
+                .stop_and_verify(name, &owner, self.retry)
+                .map(Some);
+        }
+        // A concurrent reaper may already have verified and retired this run.
+        if self
+            .config
+            .job(name)
+            .is_ok_and(|job| job.run.as_ref().is_none_or(|r| r.id != run.id))
+        {
+            return Ok(None);
+        }
+        self.colab(name, run)
+            .stop_and_verify(name, run, self.retry)
+            .map(Some)
     }
 
     fn logs(&self, name: &str) -> Result<()> {
@@ -1048,6 +1146,7 @@ mod tests {
 
     impl CommandRunner for Runtime {
         fn run(&self, invocation: Invocation<'_>) -> Result<Output> {
+            assert!(Path::new(&invocation.args[2]).parent().unwrap().is_dir());
             let mut state = self.state.lock().unwrap();
             let verb = invocation.args[3].to_str().unwrap();
             let mut output = Output {
@@ -1149,6 +1248,7 @@ mod tests {
         Config {
             root: root.join("config"),
             local_dir: root.join("durable"),
+            usage_log: root.join("usage.jsonl"),
             service: ServiceConfig::default(),
         }
     }
@@ -1225,6 +1325,22 @@ mod tests {
                 "whoami".into()
             ]));
             assert!(config.job("train")?.run.is_none());
+            let log = fs::read_to_string(&config.usage_log)?;
+            let records: Vec<serde_json::Value> = log
+                .lines()
+                .map(serde_json::from_str)
+                .collect::<serde_json::Result<_>>()?;
+            assert_eq!(records.len(), 2);
+            assert_eq!(records[0]["phase"], "start");
+            assert_eq!(records[1]["phase"], "end");
+            assert_eq!(records[0]["run_id"], records[1]["run_id"]);
+            for record in records {
+                assert_eq!(record["job"], "train");
+                assert_eq!(record["balance"], 200.0);
+                assert_eq!(record["rate"], 0.0);
+                assert_eq!(record["active_assignments"], 0);
+                assert!(record["timestamp"].as_str().unwrap().ends_with('Z'));
+            }
         }
         Ok(())
     }
@@ -1312,6 +1428,11 @@ mod tests {
             watchdog::tick(&controller)?;
             assert!(!fake.state.lock().unwrap().active);
             assert!(config.job("train")?.run.is_none());
+            let record: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(&config.usage_log)?)?;
+            assert_eq!(record["run_id"], "orphan");
+            assert_eq!(record["phase"], "end");
+            assert_eq!(record["active_assignments"], 0);
         }
         Ok(())
     }

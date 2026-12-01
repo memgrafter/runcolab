@@ -12,6 +12,7 @@ pub struct ServiceConfig {
     pub colab: ColabConfig,
     pub gcs: GcsConfig,
     pub local_dir: Option<PathBuf>,
+    pub usage_log: Option<PathBuf>,
     pub poll_seconds: u64,
     pub heartbeat_seconds: u64,
     pub pause_seconds: u64,
@@ -28,6 +29,7 @@ impl Default for ServiceConfig {
             colab: ColabConfig::default(),
             gcs: GcsConfig::default(),
             local_dir: None,
+            usage_log: None,
             poll_seconds: 5,
             heartbeat_seconds: 60,
             pause_seconds: 90,
@@ -97,6 +99,7 @@ impl Default for GcsConfig {
 pub struct Config {
     pub root: PathBuf,
     pub local_dir: PathBuf,
+    pub usage_log: PathBuf,
     pub service: ServiceConfig,
 }
 
@@ -177,6 +180,11 @@ impl Config {
             .take()
             .map(|p| expand_home(p, home))
             .unwrap_or_else(|| root.join("checkpoints"));
+        let usage_log = service
+            .usage_log
+            .take()
+            .map(|path| root.join(expand_home(path, home)))
+            .unwrap_or_else(|| home.join("data/runcolab-usage.jsonl"));
         ensure!(service.colab.auth == "oauth2", "colab.auth must be oauth2");
         ensure!(
             (1..=2).contains(&service.gcs.keep_last),
@@ -206,6 +214,7 @@ impl Config {
         Ok(Self {
             root,
             local_dir,
+            usage_log,
             service,
         })
     }

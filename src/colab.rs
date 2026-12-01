@@ -3,7 +3,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use serde::Serialize;
 use std::{
     ffi::{OsStr, OsString},
-    fs::File,
+    fs::{self, File},
     io::{Read, Seek},
     os::unix::process::CommandExt,
     path::{Path, PathBuf},
@@ -150,6 +150,10 @@ impl<'a> Colab<'a> {
         input: Option<&Path>,
         output: Option<&Path>,
     ) -> Result<Output> {
+        if let Some(parent) = self.state.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("creating Colab state directory {}", parent.display()))?;
+        }
         let mut argv = vec![
             format!("--auth={}", self.config.auth).into(),
             "--config".into(),
@@ -281,7 +285,7 @@ impl<'a> Colab<'a> {
         parse_usage(&out)
     }
 
-    pub fn verify_stopped(&self) -> Result<()> {
+    pub fn verify_stopped(&self) -> Result<Usage> {
         // Always query both independent signals, even when one request fails.
         let (sessions, usage) = (self.sessions(), self.usage());
         match (sessions, usage) {
@@ -292,7 +296,7 @@ impl<'a> Colab<'a> {
                     usage.rate,
                     usage.active_assignments
                 );
-                Ok(())
+                Ok(usage)
             }
             (sessions, usage) => {
                 bail!("could not verify Colab sessions and usage: {sessions:?}, {usage:?}")
@@ -357,7 +361,7 @@ impl<'a> Colab<'a> {
         Ok(())
     }
 
-    pub fn stop_and_verify(&self, job: &str, run: &RunState, retry: Retry) -> Result<()> {
+    pub fn stop_and_verify(&self, job: &str, run: &RunState, retry: Retry) -> Result<Usage> {
         let mut detail = String::new();
         let mut delay = retry.backoff;
         let mut zeros = 0;
@@ -397,7 +401,7 @@ impl<'a> Colab<'a> {
                     if run.allocation_confirmed && endpoint.is_some()
                         || zeros >= 3 && attempt + 1 == retry.attempts
                     {
-                        return Ok(());
+                        return Ok(u);
                     }
                     detail =
                         "awaiting repeated idle observations after ambiguous provisioning".into();
@@ -661,7 +665,9 @@ mod tests {
             ssh_identity: Some("/ssh/key file".into()),
             ..Default::default()
         };
-        let client = Colab::new(&runner, &config, "/state/job.json".into());
+        let dir = tempfile::tempdir()?;
+        let state = dir.path().join("new-state/job.json");
+        let client = Colab::new(&runner, &config, state.clone());
         let code = Path::new("/tmp/run.py");
         let timeout = Duration::from_secs(10);
         client.exec("job", code, timeout)?;
@@ -675,7 +681,7 @@ mod tests {
                 [
                     "--auth=oauth2",
                     "--config",
-                    "/state/job.json",
+                    state.to_str().unwrap(),
                     "--client-oauth-config",
                     "/oauth/client.json"
                 ]
